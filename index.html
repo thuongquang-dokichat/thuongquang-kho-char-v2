@@ -397,7 +397,7 @@ const BG_PRESETS = [
 ];
 
 const GLOBAL_SYNC = {
-  chatDbUrl: "", // Tùy chọn: dán URL Firebase Realtime Database để đồng bộ chat + kỷ lục Rắn mọi máy
+  chatDbUrl: "", // Dán URL Firebase Realtime Database để đồng bộ mắt xem + chat + kỷ lục Rắn mọi máy
   chatRoom: "thuongquang_main",
   snakeBoardKey: "thuongquang_snake_best",
   viewNamespace: "thuongquang-kho-char-v2",
@@ -455,7 +455,6 @@ async function initGlobalViews() {
   const ns = encodeURIComponent(GLOBAL_SYNC.viewNamespace);
   const key = encodeURIComponent(GLOBAL_SYNC.viewKey);
 
-  // 1) Firebase Realtime Database (nếu có cấu hình)
   const base = dbBase();
   if (base) {
     const fbUrl = `${base}/stats/${key}.json`;
@@ -475,7 +474,6 @@ async function initGlobalViews() {
     }
   }
 
-  // 2) CounterAPI v1
   const c1Url = alreadyCounted
     ? `https://api.counterapi.dev/v1/${ns}/${key}`
     : `https://api.counterapi.dev/v1/${ns}/${key}/up`;
@@ -486,7 +484,6 @@ async function initGlobalViews() {
     return;
   }
 
-  // 3) CountAPI fallback
   const c2Url = alreadyCounted
     ? `https://api.countapi.xyz/get/${ns}/${key}`
     : `https://api.countapi.xyz/hit/${ns}/${key}`;
@@ -675,25 +672,44 @@ function loadGame(name) {
   else renderDice();
 }
 
-// 2. PHÒNG CHAT / BÌNH LUẬN ONLINE (DỰ PHÒNG CỤC BỘ)
+// 2. PHÒNG CHAT ẨN DANH ONLINE (DB CHUNG + DỰ PHÒNG CỤC BỘ)
 let chatNick = localStorage.getItem(KEY_CHAT_NICK) || "";
 let chatPendingImg = "";
 let chatReplyTo = null;
 let chatUsers = JSON.parse(localStorage.getItem(KEY_CHAT_USERS) || "[]");
 let chatMessages = JSON.parse(localStorage.getItem(KEY_CHAT_LOGS) || "[]");
+let lastChatSentAt = 0;
 
 const chatChannel = ("BroadcastChannel" in window)
   ? new BroadcastChannel("tq_players_chat_channel")
   : null;
 
+function getAnonNick() {
+  const saved = (localStorage.getItem(KEY_CHAT_NICK) || "").trim();
+  if (saved) return saved;
+  const code = Math.floor(1000 + Math.random() * 9000);
+  const anon = `Khách-${code}`;
+  localStorage.setItem(KEY_CHAT_NICK, anon);
+  return anon;
+}
+
 function registerPlayer(nick) {
-  const clean = (nick || "").trim().slice(0, 24);
-  if (!clean) return "";
+  const clean = (nick || "").trim().slice(0, 24) || getAnonNick();
   if (!chatUsers.includes(clean)) {
     chatUsers = [clean, ...chatUsers.filter(u => u !== clean)].slice(0, 30);
     localStorage.setItem(KEY_CHAT_USERS, JSON.stringify(chatUsers));
   }
   return clean;
+}
+
+function mergeChatMessages(incoming) {
+  const map = new Map();
+  for (const m of [...chatMessages, ...incoming]) {
+    if (m && m.id) map.set(m.id, m);
+  }
+  chatMessages = [...map.values()]
+    .sort((a, b) => (a.ts || 0) - (b.ts || 0))
+    .slice(-120);
 }
 
 function broadcastChatState() {
@@ -707,12 +723,12 @@ async function pullRemoteChat() {
   const base = dbBase();
   if (!base) return;
   try {
-    const res = await fetch(`${base}/rooms/${encodeURIComponent(GLOBAL_SYNC.chatRoom)}.json`);
+    const res = await fetch(`${base}/rooms/${encodeURIComponent(GLOBAL_SYNC.chatRoom)}.json?orderBy="$key"&limitToLast=120`);
     if (!res.ok) return;
     const data = await res.json();
     if (!data || typeof data !== "object") return;
-    const list = Object.values(data).filter(m => m && m.id).sort((a, b) => (a.ts || 0) - (b.ts || 0)).slice(-120);
-    chatMessages = list;
+    const list = Object.values(data).filter(m => m && m.id);
+    mergeChatMessages(list);
     chatUsers = [...new Set([...list.map(m => m.sender).filter(Boolean), ...chatUsers])].slice(0, 30);
     localStorage.setItem(KEY_CHAT_LOGS, JSON.stringify(chatMessages));
     localStorage.setItem(KEY_CHAT_USERS, JSON.stringify(chatUsers));
@@ -722,14 +738,17 @@ async function pullRemoteChat() {
 
 async function pushRemoteChatMsg(msg) {
   const base = dbBase();
-  if (!base) return;
+  if (!base) return false;
   try {
-    await fetch(`${base}/rooms/${encodeURIComponent(GLOBAL_SYNC.chatRoom)}.json`, {
-      method: "POST",
+    const res = await fetch(`${base}/rooms/${encodeURIComponent(GLOBAL_SYNC.chatRoom)}/${encodeURIComponent(msg.id)}.json`, {
+      method: "PUT",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(msg)
     });
-  } catch (_) {}
+    return res.ok;
+  } catch (_) {
+    return false;
+  }
 }
 
 setInterval(pullRemoteChat, 4000);
@@ -737,7 +756,7 @@ setInterval(pullRemoteChat, 4000);
 if (chatChannel) {
   chatChannel.onmessage = (ev) => {
     const data = ev.data || {};
-    if (Array.isArray(data.messages)) chatMessages = data.messages;
+    if (Array.isArray(data.messages)) mergeChatMessages(data.messages);
     if (Array.isArray(data.users)) chatUsers = data.users;
     if ($("chatLog")) { renderPlayerChips(); renderChatLog(); }
   };
@@ -754,15 +773,16 @@ function extractPlayerMentions(text) {
 }
 
 function renderChatRoom() {
-  const modeLabel = dbBase() ? "🌐 Online mọi máy" : "💻 Cục bộ / cùng máy";
+  if (!chatNick) chatNick = getAnonNick();
+  const modeLabel = dbBase() ? "🌐 Ẩn danh online (DB chung)" : "💻 Cục bộ / cùng máy";
   $("gameContainer").innerHTML = `
     <h2>💬 Phòng Chat & Bình Luận</h2>
-    <p style="color:var(--muted);margin-top:4px">Đặt tên riêng, tag <strong>@TênNgườiChơi</strong>, trả lời theo chuỗi và gửi ảnh. Trạng thái: <strong>${modeLabel}</strong>.</p>
+    <p style="color:var(--muted);margin-top:4px">Không cần đăng nhập — để trống tên sẽ tự dùng biệt danh ẩn danh. Trạng thái: <strong>${modeLabel}</strong>.</p>
     <div class="chat-shell">
       <div class="chat-top">
         <div class="mini-row" style="flex:1">
-          <input id="chatNickInput" value="${esc(chatNick)}" placeholder="Đặt tên của bạn (vd: Quang, Linh...)" style="max-width:240px" />
-          <button class="btn btn-accent" type="button" onclick="applyChatNick()">Lưu tên</button>
+          <input id="chatNickInput" value="${esc(chatNick)}" placeholder="Biệt danh ẩn danh (vd: Khách-1234)" style="max-width:240px" />
+          <button class="btn btn-accent" type="button" onclick="applyChatNick()">Đổi tên</button>
           <button class="btn" type="button" onclick="pullRemoteChat()">🔄 Tải lại</button>
           <button class="btn" type="button" onclick="clearChatRoom()">🗑️ Xóa lịch sử</button>
         </div>
@@ -773,7 +793,7 @@ function renderChatRoom() {
       <div id="chatReplyBox"></div>
       <div id="chatAttachBox"></div>
       <form class="chat-composer" onsubmit="sendChatMsg(event)">
-        <textarea id="chatTextInput" rows="2" placeholder="Bình luận và tag @TênNgườiChơi..."></textarea>
+        <textarea id="chatTextInput" rows="2" maxlength="800" placeholder="Nhắn ẩn danh và tag @BiệtDanh..."></textarea>
         <div class="chat-composer-row">
           <label class="btn" for="chatImgFile">🖼️ Chọn ảnh</label>
           <input id="chatImgFile" type="file" accept="image/*" hidden onchange="handleChatImgFile(event)" />
@@ -789,7 +809,7 @@ function renderPlayerChips() {
   const bar = $("playerMentionBar"); if (!bar) return;
   const roster = [...new Set([...chatUsers, ...chatMessages.map(m => m.sender).filter(Boolean)])];
   if (!roster.length) {
-    bar.innerHTML = `<span style="font-size:0.82rem;color:var(--muted)">Chưa có người chơi nào trong danh sách tag — đặt tên rồi gửi tin đầu tiên nhé.</span>`;
+    bar.innerHTML = `<span style="font-size:0.82rem;color:var(--muted)">Chưa có người chơi nào trong danh sách tag — gửi tin đầu tiên nhé.</span>`;
     return;
   }
   bar.innerHTML = roster.map(name => `<button class="chip" type="button" onclick="insertMention('${esc(name)}')">@${esc(name)}</button>`).join("");
@@ -805,7 +825,7 @@ function renderChatLog() {
   const box = $("chatLog"); if (!box) return;
   const badge = $("chatCountBadge"); if (badge) badge.textContent = `${chatMessages.length} tin nhắn`;
   if (!chatMessages.length) {
-    box.innerHTML = `<div style="text-align:center;color:var(--muted);padding:24px">Chưa có bình luận nào. Đặt tên và tag bạn bè để bắt đầu.</div>`;
+    box.innerHTML = `<div style="text-align:center;color:var(--muted);padding:24px">Chưa có bình luận nào. Nhắn ẩn danh hoặc tag bạn bè để bắt đầu.</div>`;
     return;
   }
   box.innerHTML = chatMessages.map(m => {
@@ -837,10 +857,13 @@ function renderChatAttachBox() {
 }
 
 window.applyChatNick = () => {
-  const clean = registerPlayer($("chatNickInput")?.value || "");
-  if (!clean) { toast("Nhập tên người chơi trước nhé."); return; }
-  chatNick = clean; localStorage.setItem(KEY_CHAT_NICK, chatNick);
-  broadcastChatState(); renderPlayerChips(); renderChatLog(); toast(`Đã đặt tên: ${chatNick}`);
+  const raw = ($("chatNickInput")?.value || "").trim();
+  const clean = registerPlayer(raw || getAnonNick());
+  chatNick = clean;
+  localStorage.setItem(KEY_CHAT_NICK, chatNick);
+  if ($("chatNickInput")) $("chatNickInput").value = chatNick;
+  broadcastChatState(); renderPlayerChips(); renderChatLog();
+  toast(`Biệt danh hiện tại: ${chatNick}`);
 };
 window.insertMention = (name) => {
   const inp = $("chatTextInput"); if (!inp) return;
@@ -878,22 +901,42 @@ window.clearChatRoom = async () => {
 };
 window.sendChatMsg = async (e) => {
   e.preventDefault();
+  const now = Date.now();
+  if (now - lastChatSentAt < 10000) {
+    toast("Gửi chậm lại chút nhé (mỗi 10 giây 1 tin).");
+    return;
+  }
   const nickInp = $("chatNickInput");
-  const sender = registerPlayer(nickInp?.value || chatNick);
-  if (!sender) { toast("Bạn cần đặt tên trước khi nhắn tin."); nickInp?.focus(); return; }
-  chatNick = sender; localStorage.setItem(KEY_CHAT_NICK, chatNick);
-  const inp = $("chatTextInput"), text = (inp?.value || "").trim(), img = chatPendingImg;
+  const sender = registerPlayer(nickInp?.value || chatNick || getAnonNick());
+  chatNick = sender;
+  localStorage.setItem(KEY_CHAT_NICK, chatNick);
+  if (nickInp) nickInp.value = chatNick;
+
+  const inp = $("chatTextInput");
+  const text = (inp?.value || "").trim().slice(0, 800);
+  const img = chatPendingImg;
   if (!text && !img) { toast("Nhập tin nhắn hoặc chọn ảnh trước nhé."); return; }
+
   const msg = {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    ts: Date.now(), sender, mentions: extractPlayerMentions(text), replyTo: chatReplyTo, text, img,
+    id: `${now}-${Math.random().toString(36).slice(2, 6)}`,
+    ts: now,
+    sender,
+    anon: true,
+    mentions: extractPlayerMentions(text),
+    replyTo: chatReplyTo,
+    text,
+    img,
     time: new Date().toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" })
   };
-  chatMessages.push(msg);
+
+  lastChatSentAt = now;
+  mergeChatMessages([msg]);
   if (inp) inp.value = "";
   chatReplyTo = null; clearChatImg();
   broadcastChatState(); renderPlayerChips(); renderChatReplyBox(); renderChatLog();
-  await pushRemoteChatMsg(msg);
+
+  const synced = await pushRemoteChatMsg(msg);
+  if (dbBase() && !synced) toast("Đã lưu tạm ở máy, chưa đẩy được lên DB.");
 };
 
 // 3. RẮN ĂN TÁO (KỶ LỤC ONLINE)
@@ -935,7 +978,7 @@ async function pushRemoteSnakeBest(score) {
     const cur = res.ok ? await res.json() : null;
     const prev = Number(cur?.score || 0);
     if (score <= prev) return;
-    const holder = (chatNick || localStorage.getItem(KEY_CHAT_NICK) || "Người chơi").slice(0, 24);
+    const holder = (chatNick || localStorage.getItem(KEY_CHAT_NICK) || getAnonNick()).slice(0, 24);
     await fetch(url, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
